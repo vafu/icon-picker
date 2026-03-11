@@ -7,12 +7,13 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(about = "Pick a Material Symbols icon for a project")]
 struct Args {
-    /// Path to project directory
-    project_path: Option<PathBuf>,
-
-    /// Direct query string
+    /// Text string to include in query (repeatable)
     #[arg(short, long)]
-    query: Option<String>,
+    string: Vec<String>,
+
+    /// File to read and include in query (repeatable, first 5 non-empty lines)
+    #[arg(short, long)]
+    file: Vec<PathBuf>,
 
     /// Number of results
     #[arg(short = 'n', long, default_value = "5")]
@@ -23,39 +24,33 @@ struct Args {
     json: bool,
 }
 
-fn get_project_context(path: &PathBuf) -> String {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().replace('-', " ").replace('_', " "))
-        .unwrap_or_default();
-
-    let mut parts = vec![name];
-
-    for doc in &["CLAUDE.md", "README.md"] {
-        let doc_path = path.join(doc);
-        if doc_path.exists() {
-            if let Ok(text) = fs::read_to_string(&doc_path) {
-                let lines: Vec<&str> = text
-                    .lines()
-                    .filter(|l| !l.trim().is_empty() && !l.trim().starts_with("```"))
-                    .map(|l| l.trim().trim_start_matches('#').trim())
-                    .take(5)
-                    .collect();
-                parts.push(lines.join(" "));
-                break;
-            }
-        }
-    }
-
-    parts.join(" ")
+fn read_file_context(path: &PathBuf) -> String {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("Warning: cannot read {}: {}", path.display(), e);
+        String::new()
+    });
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with("```"))
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn main() {
     let args = Args::parse();
 
-    if args.query.is_none() && args.project_path.is_none() {
-        eprintln!("Provide either a project path or --query");
+    if args.string.is_empty() && args.file.is_empty() {
+        eprintln!("Provide at least one -s or -f argument");
         std::process::exit(1);
+    }
+
+    let mut queries: Vec<String> = args.string;
+    for path in &args.file {
+        let context = read_file_context(path);
+        if !context.is_empty() {
+            queries.push(context);
+        }
     }
 
     let base = project_dir();
@@ -74,26 +69,26 @@ fn main() {
         .map(|chunk| Array1::from_vec(chunk.to_vec()))
         .collect();
 
-    // Build query
-    let query = if let Some(q) = &args.query {
-        q.clone()
-    } else {
-        get_project_context(args.project_path.as_ref().unwrap())
-    };
-
-    // Embed query
+    // Embed each query separately, take best score per icon across all queries
     let mut session = load_session().expect("Failed to load ONNX model");
     let tokenizer = load_tokenizer().expect("Failed to load tokenizer");
-    let query_emb = &embed_texts(&mut session, &tokenizer, &[&query])[0];
+    let query_refs: Vec<&str> = queries.iter().map(|s| s.as_str()).collect();
+    let query_embs = embed_texts(&mut session, &tokenizer, &query_refs);
 
-    // Find top matches
-    let mut scores: Vec<(usize, f32)> = embeddings
+    let mut best_scores: Vec<(usize, f32)> = embeddings
         .iter()
         .enumerate()
-        .map(|(i, emb)| (i, cosine_similarity(query_emb, emb)))
+        .map(|(i, emb)| {
+            let best = query_embs
+                .iter()
+                .map(|qe| cosine_similarity(qe, emb))
+                .fold(f32::NEG_INFINITY, f32::max);
+            (i, best)
+        })
         .collect();
-    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    scores.truncate(args.top);
+    best_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    best_scores.truncate(args.top);
+    let scores = best_scores;
 
     if args.json {
         let results: Vec<serde_json::Value> = scores
