@@ -1,0 +1,20 @@
+[package]
+name = "icon-picker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
+ndarray = "0.17"
+tokenizers = { version = "0.21", features = ["http"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "generate-embeddings"
+path = "src/generate_embeddings.rs"
+
+[[bin]]
+name = "pick-icon"
+path = "src/pick_icon.rs"
