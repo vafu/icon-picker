@@ -1,11 +1,12 @@
 use clap::Parser;
 use icon_picker::*;
 use ndarray::Array1;
+use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(about = "Pick a Material Symbols icon for a project")]
+#[command(about = "Pick an icon for a project or workspace")]
 struct Args {
     /// Text string to include in query (repeatable)
     #[arg(short, long)]
@@ -14,6 +15,10 @@ struct Args {
     /// File to read and include in query (repeatable, first 5 non-empty lines)
     #[arg(short, long)]
     file: Vec<PathBuf>,
+
+    /// Icon family to search
+    #[arg(long, value_enum, default_value = "material")]
+    family: IconFamily,
 
     /// Number of results
     #[arg(short = 'n', long, default_value = "5")]
@@ -55,21 +60,9 @@ fn main() {
 
     let base = project_dir();
     let data_dir = base.join(DATA_DIR);
+    let entries = load_entries(&data_dir, args.family);
+    let embeddings = load_embeddings(&data_dir, args.family);
 
-    // Load precomputed data
-    let icons: Vec<String> =
-        serde_json::from_str(&fs::read_to_string(data_dir.join("icons.json")).unwrap()).unwrap();
-    let emb_bytes = fs::read(data_dir.join("embeddings.bin")).unwrap();
-    let emb_floats: Vec<f32> = emb_bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
-    let embeddings: Vec<Array1<f32>> = emb_floats
-        .chunks_exact(EMBEDDING_DIM)
-        .map(|chunk| Array1::from_vec(chunk.to_vec()))
-        .collect();
-
-    // Embed each query separately, take best score per icon across all queries
     let mut session = load_session().expect("Failed to load ONNX model");
     let tokenizer = load_tokenizer().expect("Failed to load tokenizer");
     let query_refs: Vec<&str> = queries.iter().map(|s| s.as_str()).collect();
@@ -88,22 +81,74 @@ fn main() {
         .collect();
     best_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
     best_scores.truncate(args.top);
-    let scores = best_scores;
 
     if args.json {
-        let results: Vec<serde_json::Value> = scores
+        let results: Vec<serde_json::Value> = best_scores
             .iter()
-            .map(|(i, s)| {
-                serde_json::json!({
-                    "icon": icons[*i],
-                    "score": s,
-                })
+            .map(|(i, score)| {
+                let entry = &entries[*i];
+                let mut value = json!({
+                    "icon": entry.icon,
+                    "score": score,
+                });
+                if let Some(glyph) = &entry.glyph {
+                    value["glyph"] = json!(glyph);
+                }
+                value
             })
             .collect();
         println!("{}", serde_json::to_string(&results).unwrap());
     } else {
-        for (i, score) in &scores {
-            println!("{:30} {:.4}", icons[*i], score);
+        for (i, score) in &best_scores {
+            let entry = &entries[*i];
+            match &entry.glyph {
+                Some(glyph) => println!("{:30} {} {:.4}", entry.icon, glyph, score),
+                None => println!("{:30} {:.4}", entry.icon, score),
+            }
         }
     }
+}
+
+fn load_entries(data_dir: &std::path::Path, family: IconFamily) -> Vec<IconEntry> {
+    let path = data_dir.join(family.entries_file());
+    if path.exists() {
+        return serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    }
+
+    let legacy = family
+        .legacy_entries_file()
+        .map(|file| data_dir.join(file))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| path.clone());
+    let icons: Vec<String> = serde_json::from_str(&fs::read_to_string(legacy).unwrap()).unwrap();
+    icons
+        .into_iter()
+        .map(|icon| IconEntry {
+            description: humanize(&icon),
+            icon,
+            glyph: None,
+        })
+        .collect()
+}
+
+fn load_embeddings(data_dir: &std::path::Path, family: IconFamily) -> Vec<Array1<f32>> {
+    let path = data_dir.join(family.embeddings_file());
+    let path = if path.exists() {
+        path
+    } else {
+        family
+            .legacy_embeddings_file()
+            .map(|file| data_dir.join(file))
+            .filter(|path| path.exists())
+            .unwrap_or(path)
+    };
+    let emb_bytes = fs::read(path).unwrap();
+    let emb_floats: Vec<f32> = emb_bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    emb_floats
+        .chunks_exact(EMBEDDING_DIM)
+        .map(|chunk| Array1::from_vec(chunk.to_vec()))
+        .collect()
 }
